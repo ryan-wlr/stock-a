@@ -4,6 +4,7 @@ import pandas as pd
 import yfinance as yf
 import numpy as np
 import requests
+import matplotlib.pyplot as plt
 
 # Yahoo often blocks requests without a browser-like User-Agent
 def _yahoo_session():
@@ -19,6 +20,49 @@ def _yahoo_session():
 _REQUEST_DELAY = 0.2
 
 CHART_URL = "https://query1.finance.yahoo.com/v8/finance/chart/{ticker}?interval=1d&range=1mo"
+# Daily bars for ~1y+ of trading days (needed for MA200 when yfinance is empty)
+CHART_HISTORY_URL = (
+    "https://query1.finance.yahoo.com/v8/finance/chart/{ticker}"
+    "?interval=1d&range=2y&includePrePost=false"
+)
+
+
+def history_from_yahoo_chart_api(session, symbol: str):
+    """
+    Build a price DataFrame (DatetimeIndex, Close) from Yahoo's chart endpoint.
+    Same session/headers as spot prices — works when yfinance returns empty.
+    """
+    symbol = str(symbol).strip()
+    if not symbol:
+        return None
+    url = CHART_HISTORY_URL.format(ticker=requests.utils.quote(symbol))
+    try:
+        time.sleep(_REQUEST_DELAY)
+        r = session.get(url, timeout=25)
+        r.raise_for_status()
+        payload = r.json()
+        result = payload.get("chart", {}).get("result")
+        if not result:
+            return None
+        res0 = result[0]
+        ts = res0.get("timestamp") or []
+        quotes = (res0.get("indicators") or {}).get("quote") or [{}]
+        q0 = quotes[0] if quotes else {}
+        closes = q0.get("close") or []
+        if not ts or not closes:
+            return None
+        n = min(len(ts), len(closes))
+        if n < 1:
+            return None
+        ts, closes = ts[:n], closes[:n]
+        idx = pd.to_datetime(ts, unit="s")
+        df = pd.DataFrame({"Close": closes}, index=idx)
+        df = df.loc[pd.notna(df["Close"]) & (df["Close"] > 0)]
+        if df.empty:
+            return None
+        return df.sort_index()
+    except Exception:
+        return None
 
 
 def _price_from_yahoo_chart_api(session, symbol: str):
@@ -32,7 +76,7 @@ def _price_from_yahoo_chart_api(session, symbol: str):
     url = CHART_URL.format(ticker=requests.utils.quote(symbol))
     try:
         time.sleep(_REQUEST_DELAY)
-        r = session.get(url, timeout=8)
+        r = session.get(url, timeout=15)
         r.raise_for_status()
         data = r.json()
         result = data.get("chart", {}).get("result")
@@ -105,7 +149,8 @@ def _last_close(ticker, periods=("5d", "1mo")):
     except Exception:
         pass
     return np.nan
-
+        
+        
 
 def get_fx_rate(from_currency, to_currency: str = "EUR", session=None) -> float:
     """
@@ -120,7 +165,7 @@ def get_fx_rate(from_currency, to_currency: str = "EUR", session=None) -> float:
     if pd.notna(rate) and rate > 0:
         return float(rate)
     try:
-        rate = _last_close(yf.Ticker(pair, session=sess))
+        rate = _last_close(yf.Ticker(pair))
         return rate if pd.notna(rate) and rate > 0 else np.nan
     except Exception:
         return np.nan
@@ -128,30 +173,23 @@ def get_fx_rate(from_currency, to_currency: str = "EUR", session=None) -> float:
 
 def get_prices_batch(tickers: list, session=None) -> dict:
     """
-    Fetch last close for multiple tickers. Tries Chart API first (reliable, won't hang),
-    then yfinance batch. Returns dict ticker -> price (native).
+    Fetch last close for multiple tickers in one request. Returns dict ticker -> price (native).
     """
     if not tickers:
         return {}
     tickers = [str(t).strip() for t in tickers if pd.notna(t) and str(t).strip()]
     if not tickers:
         return {}
-    sess = session or _yahoo_session()
-    # Try Chart API first (each request has timeout; avoids yf.download hanging)
-    out = get_prices_via_chart_api(tickers, session=sess)
-    if out:
-        return out
     try:
         time.sleep(_REQUEST_DELAY)
         data = yf.download(
             tickers,
-            period="5d",
+            period="1mo",
             progress=False,
             auto_adjust=True,
             group_by="column",
             threads=False,
-            timeout=8,
-            session=sess,
+            timeout=15,
         )
         out = {}
         if data.empty:
@@ -197,7 +235,7 @@ def get_price_local(row, fx_cache: dict, session=None) -> float:
         sym = str(row["Ticker"]).strip()
         price_native = _price_from_yahoo_chart_api(sess, sym)
         if pd.isna(price_native) or price_native <= 0:
-            price_native = _last_close(yf.Ticker(sym, session=sess))
+            price_native = _last_close(yf.Ticker(sym))
         if pd.isna(price_native) or price_native <= 0:
             return np.nan
         rate = fx_cache.get(row["Currency Yahoo"], np.nan)
@@ -206,3 +244,374 @@ def get_price_local(row, fx_cache: dict, session=None) -> float:
         return price_native * rate
     except Exception:
         return np.nan
+
+# Build a function that retrives prices and info
+def get_history(ticker, period="1y", interval="1d", session=None):
+    """
+    Fetch historical data for a ticker.
+    yfinance must use its default HTTP client (do not pass requests.Session — unsupported).
+    If history is empty or errors, falls back to Yahoo Chart API (browser-like requests session).
+    """
+    sess = session or _yahoo_session()
+    sym = str(ticker).strip()
+    if not sym:
+        return None, None
+    info = {}
+    try:
+        t = yf.Ticker(sym)
+        time.sleep(_REQUEST_DELAY)
+        price_history = t.history(period=period, interval=interval, timeout=20)
+        if (
+            price_history is not None
+            and not price_history.empty
+            and "Close" in price_history.columns
+            and pd.notna(price_history["Close"].iloc[-1])
+            and float(price_history["Close"].iloc[-1]) > 0
+        ):
+            try:
+                raw = t.info
+                info = raw if isinstance(raw, dict) else {}
+            except Exception:
+                pass
+            return price_history, info
+    except Exception as e:
+        print(f"[WARN] yfinance history failed for {sym}: {e}")
+
+    df = history_from_yahoo_chart_api(sess, sym)
+    if df is not None and not df.empty:
+        return df, info
+    print(f"[WARN] No usable history for {sym} (yfinance empty; chart API returned nothing).")
+    return None, None
+
+
+def latest_vs_ma_label(latest_price, ma_val):
+    """Latest close vs MA: Above if price > MA, Below if price < MA."""
+    if not pd.notna(latest_price) or not pd.notna(ma_val):
+        return "n/a"
+    if latest_price > ma_val:
+        return "Above"
+    if latest_price < ma_val:
+        return "Below"
+    return "Equal"
+
+
+def compute_moving_averages(ticker):
+    """
+    Compute moving averages for a ticker
+    """
+    try:
+        price_history, info = get_history(ticker)
+        if price_history is None or price_history.empty or "Close" not in price_history.columns:
+            return None, None
+        price_history["MA50"] = price_history["Close"].rolling(50).mean()
+        price_history["MA100"] = price_history["Close"].rolling(100).mean()
+        price_history["MA200"] = price_history["Close"].rolling(200).mean()
+
+        latest = {
+            "latest_price": float(price_history["Close"].iloc[-1]) if pd.notna(price_history["Close"].iloc[-1]) else np.nan,
+            "ma50": float(price_history["MA50"].iloc[-1]) if pd.notna(price_history["MA50"].iloc[-1]) else np.nan,
+            "ma100": float(price_history["MA100"].iloc[-1]) if pd.notna(price_history["MA100"].iloc[-1]) else np.nan,
+            "ma200": float(price_history["MA200"].iloc[-1]) if pd.notna(price_history["MA200"].iloc[-1]) else np.nan,
+        }
+        latest_price = latest["latest_price"]
+        ma50 = latest["ma50"]
+        ma100 = latest["ma100"]
+        ma200 = latest["ma200"]
+        # Terminal log (ASCII only — Windows consoles often use cp1252 and choke on emoji)
+        _tag_mark = {"Above": "^", "Below": "v", "Equal": "=", "n/a": "?"}
+        print(f"\n[MA] {ticker} - spot vs moving averages")
+        lp_txt = f"{latest_price:.1f}" if pd.notna(latest_price) else "n/a"
+        print(f"  Latest: {lp_txt}")
+        for ma_label, ma_val in (("MA50", ma50), ("MA100", ma100), ("MA200", ma200)):
+            tag = latest_vs_ma_label(latest_price, ma_val)
+            mk = _tag_mark.get(tag, "")
+            if pd.notna(ma_val):
+                print(f"  {ma_label}: {ma_val:.1f} ({tag}) {mk}")
+            else:
+                print(f"  {ma_label}: n/a ({tag}) {mk}")
+        return price_history, latest
+    except Exception as e:
+        # Keep utility Streamlit-friendly by returning status instead of printing to terminal.
+        return None, None
+
+def plot_moving_averages(price_history, ticker):
+    """
+    Build a matplotlib figure for moving averages.
+    The caller can render it with st.pyplot(fig) in Streamlit.
+    """
+    if price_history is None or price_history.empty:
+        return None
+    fig, ax = plt.subplots(figsize=(10, 4))
+    ax.plot(price_history["Close"], label="Close")
+    ax.plot(price_history["MA50"], label="MA50")
+    ax.plot(price_history["MA100"], label="MA100")
+    ax.plot(price_history["MA200"], label="MA200")
+
+    # Customize the plot
+    ax.set_title(f"{ticker} - Moving Average vs Price")
+    ax.set_xlabel("Date")
+    ax.set_ylabel("Price")
+    ax.grid(True)
+    ax.legend()
+    fig.tight_layout()
+    return fig
+
+
+def _rolling_annualized_vol_series(price_history, window=250):
+    """
+    Daily returns -> rolling annualized volatility (%), sqrt(250) scaling.
+    Returns (series, window_used) or (None, None).
+    """
+    if price_history is None or price_history.empty or "Close" not in price_history.columns:
+        return None, None
+    returns = price_history["Close"].pct_change().dropna()
+    if len(returns) < 5:
+        return None, None
+    w = min(window, max(5, len(returns) - 1))
+    rolling = returns.rolling(window=w).std() * np.sqrt(250) * 100
+    return rolling, w
+
+
+def compute_volatility_from_price_history(price_history):
+    """Latest rolling annualized volatility (%) from a Close series; None if unavailable."""
+    rolling, _ = _rolling_annualized_vol_series(price_history)
+    if rolling is None or rolling.empty:
+        return None
+    v = rolling.iloc[-1]
+    if pd.isna(v):
+        return None
+    return float(v)
+
+
+def compute_volatility(ticker):
+    """Latest rolling annualized volatility (%). None if history is unavailable."""
+    price_history, _ = get_history(ticker)
+    return compute_volatility_from_price_history(price_history)
+
+
+def plot_volatility(price_history, ticker):
+    """
+    Matplotlib figure: rolling annualized volatility over time (%).
+    Same convention as compute_volatility; render with st.pyplot(fig) in Streamlit.
+    """
+    rolling, w = _rolling_annualized_vol_series(price_history)
+    if rolling is None or rolling.empty:
+        return None
+    fig, ax = plt.subplots(figsize=(10, 4))
+    rolling.plot(ax=ax, color="steelblue", label=f"Ann. vol % (~{w}d window)")
+    ax.set_title(f"{ticker} — rolling volatility (annualized %)")
+    ax.set_xlabel("Date")
+    ax.set_ylabel("Volatility %")
+    ax.grid(True)
+    ax.legend(loc="upper right")
+    fig.tight_layout()
+    return fig
+
+
+def _first_finite_positive_eps(info):
+    """First positive trailing EPS from Yahoo `info`, or None if unknown, False if clearly non-positive."""
+    for key in ("trailingEps", "epsTrailingTwelveMonths"):
+        v = info.get(key)
+        if v is None or not isinstance(v, (int, float)) or not pd.notna(v) or not np.isfinite(v):
+            continue
+        if v <= 0:
+            return False, None
+        return True, float(v)
+    return None, None
+
+
+def _price_for_pe(info):
+    for key in ("currentPrice", "regularMarketPrice", "regularMarketPreviousClose", "previousClose"):
+        v = info.get(key)
+        if v is not None and isinstance(v, (int, float)) and pd.notna(v) and np.isfinite(v) and v > 0:
+            return float(v)
+    return None
+
+
+def compute_pe_ratio(ticker):
+    """
+    Trailing P/E from Yahoo (yfinance .info) for issuers with positive TTM earnings.
+
+    Uses trailing P/E only when trailing EPS is positive (or computable as price/positive EPS).
+    Forward P/E is not used here, so a positive forward multiple cannot mask negative trailing earnings.
+    Returns np.nan if earnings are negative, missing, or not applicable (ETF/crypto).
+    """
+    sym = str(ticker).strip()
+    if not sym:
+        return np.nan
+    try:
+        time.sleep(_REQUEST_DELAY)
+        info = yf.Ticker(sym).info
+        if not isinstance(info, dict):
+            return np.nan
+
+        earn_ok, eps = _first_finite_positive_eps(info)
+        if earn_ok is False:
+            return np.nan
+
+        tpe = info.get("trailingPE")
+        if earn_ok is True and eps is not None:
+            if tpe is not None and isinstance(tpe, (int, float)) and pd.notna(tpe) and np.isfinite(tpe) and tpe > 0:
+                return float(tpe)
+            price = _price_for_pe(info)
+            if price is not None and eps > 0:
+                return price / eps
+            return np.nan
+
+        # Trailing EPS not reported: only trust Yahoo's trailing P/E if it is a positive finite multiple.
+        if tpe is not None and isinstance(tpe, (int, float)) and pd.notna(tpe) and np.isfinite(tpe) and tpe > 0:
+            return float(tpe)
+        return np.nan
+    except Exception:
+        pass
+    return np.nan
+
+
+def plot_pe_ratio(df):
+    """
+    Matplotlib figure: PE ratio bar chart for unique tickers in the holdings DataFrame.
+    Render in Streamlit with st.pyplot(fig, use_container_width=True); do not use plt.show().
+    Returns (figure_or_none, dict ticker -> pe, list of tickers with no usable P/E for warnings).
+    """
+    if df is None or df.empty or "Ticker" not in df.columns:
+        return None, {}, []
+    pe_ratios = {}
+    missing = []
+    for ticker in df["Ticker"].astype(str).str.strip().unique():
+        if not ticker or ticker.lower() == "nan":
+            continue
+        pe_ratio = compute_pe_ratio(ticker)
+        if pd.notna(pe_ratio) and pe_ratio > 0:
+            pe_ratios[ticker] = pe_ratio
+        else:
+            missing.append(ticker)
+    if not pe_ratios:
+        return None, {}, missing
+    fig, ax = plt.subplots(figsize=(10, 5))
+    tickers_ord = list(pe_ratios.keys())
+    vals = [pe_ratios[t] for t in tickers_ord]
+    x = np.arange(len(tickers_ord))
+    ax.bar(x, vals, color="#E74C3C", edgecolor="white", linewidth=0.5)
+    ax.set_xticks(x)
+    ax.set_xticklabels(tickers_ord, rotation=45, ha="right")
+    ax.set_title("Portfolio Tickers PE Ratio")
+    ax.set_xlabel("Ticker")
+    ax.set_ylabel("PE Ratio")
+    ymax = max(vals) * 1.12 if vals else 40.0
+    ax.set_ylim(0, max(ymax, 5.0))
+    ax.grid(axis="y", color="#d0d0d0", linestyle="-", linewidth=0.8, alpha=0.9)
+    ax.set_axisbelow(True)
+    fig.tight_layout()
+    return fig, pe_ratios, missing
+
+
+def beta_values(ticker):
+    """
+    Fetch beta from Yahoo Finance info for one ticker.
+    Returns float beta or np.nan when unavailable.
+    """
+    sym = str(ticker).strip()
+    if not sym:
+        return np.nan
+    try:
+        time.sleep(_REQUEST_DELAY)
+        info = yf.Ticker(sym).info
+        if not isinstance(info, dict):
+            return np.nan
+        v = info.get("beta")
+        if v is not None and isinstance(v, (int, float)) and pd.notna(v) and np.isfinite(v):
+            return float(v)
+    except Exception:
+        pass
+    return np.nan
+
+
+def plot_beta(beta_dict):
+    """
+    Matplotlib figure for beta values by ticker.
+    Returns None if there is nothing to plot.
+    """
+    if not beta_dict:
+        return None
+    tickers_ord = list(beta_dict.keys())
+    vals = [beta_dict[t] for t in tickers_ord]
+    fig, ax = plt.subplots(figsize=(10, 5))
+    x = np.arange(len(tickers_ord))
+    ax.bar(x, vals, color="#9B59B6", edgecolor="white", linewidth=0.5)
+    ax.set_xticks(x)
+    ax.set_xticklabels(tickers_ord, rotation=45, ha="right")
+    ax.set_title("Portfolio Tickers Beta")
+    ax.set_xlabel("Ticker")
+    ax.set_ylabel("Beta")
+    ax.axhline(1.0, color="#666666", linestyle="--", linewidth=1, alpha=0.8)
+    ymax = max(vals) * 1.12 if vals else 2.0
+    ax.set_ylim(0, max(ymax, 1.2))
+    ax.grid(axis="y", color="#d0d0d0", linestyle="-", linewidth=0.8, alpha=0.9)
+    ax.set_axisbelow(True)
+    fig.tight_layout()
+    return fig
+
+
+def compute_sharpe_ratio(ticker, risk_free_rate=0.0):
+    """
+    Annualized Sharpe ratio from daily returns using ~250 trading days.
+    Returns float or None when unavailable.
+    """
+    price_history, _ = get_history(ticker)
+    if price_history is None or price_history.empty or "Close" not in price_history.columns:
+        return None
+    returns = price_history["Close"].pct_change().dropna()
+    if returns.empty:
+        return None
+    excess = returns - (risk_free_rate / 250.0)
+    vol = excess.std()
+    if pd.isna(vol) or vol <= 0:
+        return None
+    sharpe = (excess.mean() / vol) * np.sqrt(250)
+    if not pd.notna(sharpe) or not np.isfinite(sharpe):
+        return None
+    return float(sharpe)
+
+
+def compute_rsi(ticker, period=14):
+    """
+    RSI time series from Close prices for a ticker.
+    Returns a pandas Series or None.
+    """
+    price_history, _ = get_history(ticker)
+    if price_history is None or price_history.empty or "Close" not in price_history.columns:
+        return None
+    delta = price_history["Close"].diff()
+    gain = delta.clip(lower=0.0)
+    loss = -delta.clip(upper=0.0)
+    avg_gain = gain.ewm(alpha=1 / period, adjust=False, min_periods=period).mean()
+    avg_loss = loss.ewm(alpha=1 / period, adjust=False, min_periods=period).mean()
+    rs = avg_gain / avg_loss.replace(0, np.nan)
+    rsi = 100 - (100 / (1 + rs))
+    rsi = rsi.replace([np.inf, -np.inf], np.nan).dropna()
+    if rsi.empty:
+        return None
+    return rsi
+
+
+def compute_macd(ticker, fast=12, slow=26, signal=9):
+    """
+    MACD indicators for a ticker.
+    Returns DataFrame with columns: MACD, Signal, Histogram or None.
+    """
+    price_history, _ = get_history(ticker)
+    if price_history is None or price_history.empty or "Close" not in price_history.columns:
+        return None
+    close = price_history["Close"].astype(float)
+    ema_fast = close.ewm(span=fast, adjust=False).mean()
+    ema_slow = close.ewm(span=slow, adjust=False).mean()
+    macd = ema_fast - ema_slow
+    signal_line = macd.ewm(span=signal, adjust=False).mean()
+    hist = macd - signal_line
+    out = pd.DataFrame(
+        {"MACD": macd, "Signal": signal_line, "Histogram": hist},
+        index=price_history.index,
+    ).dropna()
+    if out.empty:
+        return None
+    return out
